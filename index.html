@@ -166,6 +166,9 @@ h1{font-family:var(--display);font-variation-settings:"opsz" 72;font-weight:800;
 .meta{font-size:14px;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}
 .film.watched .ttl{color:var(--muted)}
 .film.gone{opacity:.5}
+.film.else{opacity:.6}                 /* keresésnél: máshol (másik ország/szolgáltató) elérhető */
+.achips.paused{opacity:.4}             /* keresés közben a szűrők szünetelnek */
+.snote{font-size:13px;color:var(--muted);margin:0}
 .film.gone .poster{filter:grayscale(1)}
 .film.hid{opacity:.45}
 .badges{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
@@ -378,6 +381,7 @@ details.logbox>summary{cursor:pointer;font-weight:700}
     <button class="btn icon" id="dice" type="button"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><circle cx="8.5" cy="8.5" r="1.3" fill="currentColor"/><circle cx="15.5" cy="15.5" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/></svg></button>
   </div>
   <!-- az aktív szűrők címkéi; a ✕ egyenként törli őket -->
+  <p class="snote" id="searchNote" hidden></p>
   <div class="achips" id="actChips" hidden></div>
   <p class="stat" id="stats"></p>
 </div>
@@ -564,6 +568,7 @@ const T = {
     ch_new:"Neu (7 Tage)", ch_season:"Neue Staffel", ch_noGone:"Ohne nicht mehr verfügbare", ch_hidden:"Mit ausgeblendeten", ch_asc:"Aufsteigend sortiert",
     ch_only:"Nur", ch_not:"Nicht", ySince:y=>`ab ${y}`, yUntil:y=>`bis ${y}`,
     chipDel:l=>`Filter „${l}“ entfernen`, sortBy:l=>`Sortiert nach: ${l}.`,
+    searchPaused:n=>`Während der Suche sind alle Filter pausiert${n ? ` (${n})` : ""} – auch Region und Dienste. Blass: anderswo verfügbar.`,
     logT:"Verlauf der Markierungen", logHint:"Die letzten 200 Markierungen auf diesem Gerät, mit Zeit und Ort.", logExp:"Verlauf speichern", logEmpty:"Noch keine Einträge.",
     src_list:"Liste", src_trend:"Trends", src_new:"Neu im Angebot", src_dice:"Zufall",
     regionT:"Streaming-Region", reg_HU:"Ungarn", reg_DE:"Deutschland", regLast:"Mindestens ein Land muss ausgewählt bleiben.",
@@ -620,6 +625,7 @@ const T = {
     ch_new:"Új (7 nap)", ch_season:"Friss évad", ch_noGone:"Nem elérhetők nélkül", ch_hidden:"Elrejtettekkel", ch_asc:"Növekvő sorrend",
     ch_only:"Csak", ch_not:"Nem", ySince:y=>`${y} óta`, yUntil:y=>`${y}-ig`,
     chipDel:l=>`„${l}” szűrő törlése`, sortBy:l=>`Rendezés: ${l.toLowerCase()}.`,
+    searchPaused:n=>`Keresés közben minden szűrő szünetel${n ? ` (${n})` : ""}, a régió és a szolgáltatók is. Halványan: máshol elérhető.`,
     logT:"Jelölések naplója", logHint:"Az utolsó 200 jelölés ezen az eszközön, idővel és hellyel.", logExp:"Napló mentése", logEmpty:"Még nincs bejegyzés.",
     src_list:"lista", src_trend:"trendek", src_new:"újdonságok", src_dice:"kocka",
     regionT:"Streaming-régió", reg_HU:"Magyarország", reg_DE:"Németország", regLast:"Legalább egy országnak bekapcsolva kell maradnia.",
@@ -948,6 +954,8 @@ function resetPreset(){
    avail szerkezete: { "DE": { "netflix": {first, on, last, gone}, ... }, "HU": {...} }
    onIn   = egy bekapcsolt szolgáltatónál MOST elérhető az adott országban
    everIn = egy bekapcsolt szolgáltatónál valaha elérhető volt ott */
+/* keresés ékezet nélkül: "gyuruk" megtalálja a „Gyűrűk”-et, "konig" a „König”-et */
+const fold = s => (s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ß/g, "ss");
 const onIn = (m, c) => Object.entries(m.avail[c] || {}).some(([k, a]) => svcSel(k) && a.on);
 const everIn = (m, c) => Object.keys(m.avail[c] || {}).some(svcSel);
 function isAvailable(m){
@@ -990,7 +998,7 @@ const tmdbScore = m => (m.tmdb && (m.tmdb_n || 0) >= 20) ? m.tmdb : null;
 function apply(){
   const d = cur(); if (!d) return;
   const {seen, watch, recs, hidden} = L[kind], rRemote = recsRemote[kind];
-  const q = $("#q").value.trim().toLowerCase(), sort = $("#sort").value;
+  const q = fold($("#q").value.trim()), sort = $("#sort").value;
   const minVotes = +$("#votes").value, showGone = $("#showGone").checked;
   const yf = $("#yFrom").value, yt = $("#yTo").value;
   const lf = $("#listFilter").value, sf = $("#seenFilter").value;
@@ -998,9 +1006,22 @@ function apply(){
   const showHidden = $("#showHidden").checked;
   const onlyNew = $("#onlyNew").checked, newSeason = kind === "tv" && $("#newSeason").checked;
 
+  /* KERESÉS (v19): ha a keresőben van szöveg, MINDEN szűrő szünetel (a régió és a
+     szolgáltatók is) – a cím alapján az összes film/sorozat között keres.
+     Sorrend: 0 = nálad (régió + bekapcsolt szolgáltató) most elérhető,
+              1 = máshol most elérhető (halványan), 2 = már nem elérhető (szürkén). */
+  if (q) {
+    view = d.all.filter(m => {
+      if (m._s == null) m._s = fold(`${m.title || ""} ${m.title_hu || ""} ${m.orig || ""}`);
+      if (!m._s.includes(q)) return false;
+      m._on = isAvailable(m);
+      m._else = !m._on && Object.values(m.avail).some(r => Object.values(r).some(a => a.on));
+      return true;
+    });
+  } else
   view = d.all.filter(m => {
     if (!inScope(m)) return false;
-    m._on = isAvailable(m);
+    m._on = isAvailable(m); m._else = false;
     if (!showGone && !m._on) return false;
     if ((yf || yt) && !m.year) return false;
     if (yf && m.year < yf) return false;
@@ -1017,7 +1038,6 @@ function apply(){
     if (sf === "yes" && !seen[m.id]) return false;
     if (sf === "no" && seen[m.id]) return false;
     if (minVotes && ((m.r && m.r.votes) || 0) < minVotes) return false;
-    if (q && !`${m.title || ""} ${m.title_hu || ""} ${m.orig || ""}`.toLowerCase().includes(q)) return false;
     return true;
   });
 
@@ -1043,7 +1063,8 @@ function apply(){
                pop: m => m.pop || null, newseason: m => ls(m) || null, year: m => m.year, added: m => m.added, gone: m => lastGone(m) || null}[sort];
   const miss = m => val ? val(m) == null : false;
   const c = (a, b) => (miss(a) - miss(b)) || (dir === "asc" ? cmp(b, a) : cmp(a, b));
-  view.sort((a, b) => (sort !== "gone" && (b._on - a._on)) || c(a, b));
+  const tier = m => m._on ? 0 : m._else ? 1 : 2;
+  view.sort((a, b) => (q ? tier(a) - tier(b) : (sort !== "gone" && (b._on - a._on))) || c(a, b));
 
   updateStats();
   page = 0; render();
@@ -1079,6 +1100,10 @@ function updateStats(){
   ACT = activeChips();
   $("#actChips").innerHTML = ACT.map((c, i) => `<button class="achip" type="button" data-n="${i}" aria-label="${esc(t("chipDel")(c.l))}">${esc(c.l)}${ICON.x}</button>`).join("");
   $("#actChips").hidden = !ACT.length;
+  const searching = !!$("#q").value.trim();
+  $("#actChips").classList.toggle("paused", searching);
+  $("#searchNote").hidden = !searching;
+  if (searching) $("#searchNote").textContent = t("searchPaused")(ACT.length);
   $("#fCount").textContent = ACT.length; $("#fCount").hidden = !ACT.length;
   $("#fAct").textContent = ACT.length ? t("nActive")(ACT.length) : "";
   if (!d) return;
@@ -1135,7 +1160,7 @@ function card(m){
   const badges = [isNew(m) && `<span class="b new">${t("newBadge")}</span>`,
                   kind === "tv" && isNewSeason(m) && `<span class="b season">${t("newSeasonBadge")}</span>`,
                   rc && `<span class="b rec">${t("recBadge")}</span>`].filter(Boolean).join("");
-  return `<div class="film${m._on ? "" : " gone"}${w ? " watched" : ""}${hd ? " hid" : ""}${open ? " open" : ""}" data-id="${m.id}">
+  return `<div class="film${m._on ? "" : m._else ? " else" : " gone"}${w ? " watched" : ""}${hd ? " hid" : ""}${open ? " open" : ""}" data-id="${m.id}">
     <a class="pw" href="${link}" target="_blank" rel="noopener" data-open="${m.id}" tabindex="-1" aria-hidden="true">${m.poster ? `<img class="poster" loading="lazy" alt="" src="${IMG}${m.poster}">` : `<div class="poster"></div>`}${w ? `<span class="tick">✓</span>` : ""}</a>
     <div class="mid">
       <a class="ttl" href="${link}" target="_blank" rel="noopener" data-open="${m.id}" aria-expanded="${open}">${esc(ttl(m))}</a>
